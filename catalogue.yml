@@ -1,0 +1,167 @@
+# Catalogue de métadonnées : ce que contient chaque table, d'où elle vient et qui en répond.
+# "sensibles" : colonnes qui, combinées, pourraient aider à retrouver une personne.
+tables:
+  bronze.courses_fichiers:
+    description: Trajets des fichiers mensuels officiels, copiés sans correction
+    provenance: Fichiers NYC TLC
+    responsable: Ingestion, lakehouse et qualité
+    conservation: Illimitée (données publiques)
+    sensibles: [tpep_pickup_datetime, tpep_dropoff_datetime, pulocationid, dolocationid, tip_amount]
+    colonnes:
+      vendorid: Fournisseur du compteur
+      tpep_pickup_datetime: Date et heure de départ
+      tpep_dropoff_datetime: Date et heure d'arrivée
+      passenger_count: Nombre de passagers
+      trip_distance: Distance en miles
+      ratecodeid: Code du tarif appliqué
+      store_and_fwd_flag: Trajet envoyé en différé (Y ou N)
+      pulocationid: Zone de départ
+      dolocationid: Zone d'arrivée
+      payment_type: Moyen de paiement
+      fare_amount: Prix de la course en dollars
+      extra: Suppléments
+      mta_tax: Taxe MTA
+      tip_amount: Pourboire
+      tolls_amount: Péages
+      improvement_surcharge: Taxe d'amélioration
+      total_amount: Montant total en dollars
+      congestion_surcharge: Taxe de congestion
+      airport_fee: Taxe d'aéroport
+      cbd_congestion_fee: Taxe du centre de Manhattan (depuis 2025)
+      mois: Mois du fichier
+      source: Fichier d'origine
+      date_ingestion: Date de chargement
+  bronze.courses_flux:
+    description: Messages Kafka de chaque trajet reçu en direct, copiés sans correction
+    provenance: PostgreSQL, Debezium puis Kafka
+    responsable: Ingestion, lakehouse et qualité
+    conservation: 30 jours par défaut (CONSERVATION_JOURS)
+    sensibles: [message]
+    colonnes:
+      message: Message JSON de Debezium
+      source: Topic Kafka
+      partition: Partition Kafka
+      position: Position dans la partition
+      date_kafka: Date d'arrivée dans Kafka
+      date_ingestion: Date de chargement
+      jour: Jour de chargement, utilisé pour effacer les trajets trop anciens
+  silver.courses: &silver
+    description: Trajets valides, typés et sans doublon
+    provenance: Tables Bronze, après Great Expectations
+    responsable: Ingestion, lakehouse et qualité
+    conservation: Durée du projet, heure arrondie au quart d'heure
+    sensibles: [debut, zone_depart, zone_arrivee]
+    colonnes:
+      course_id: Identifiant calculé à partir du contenu du trajet
+      mois: Mois du trajet
+      heure: Heure de départ
+      debut: Départ arrondi au quart d'heure
+      zone_depart: Zone de départ
+      zone_arrivee: Zone d'arrivée
+      distance_km: Distance en kilomètres
+      duree_min: Durée en minutes
+      montant: Montant total en dollars
+      origine: fichier (batch) ou flux (temps réel)
+      dans_le_mois: 1 si la date correspond au mois annoncé
+  silver.quarantaine:
+    <<: *silver
+    description: Trajets écartés parce qu'ils violent une règle de qualité
+  gold.demande_batch:
+    description: Vue batch, demande exacte par zone et par heure
+    provenance: silver.courses
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes: &demande
+      heure: Heure de départ
+      zone: Zone de départ
+      nb_courses: Nombre de courses
+      recette: Somme des montants en dollars
+      distance_moyenne: Distance moyenne en kilomètres
+      duree_moyenne: Durée moyenne en minutes
+      chemin: batch ou temps réel
+  gold.demande_vitesse:
+    description: Vue temps réel, demande par zone et par heure mise à jour en continu
+    provenance: bronze.courses_flux
+    responsable: Ingestion, lakehouse et qualité
+    conservation: Illimitée (totaux)
+    colonnes: *demande
+  gold.demande:
+    description: Vue réconciliée, batch pour les heures terminées et temps réel ensuite
+    provenance: gold.demande_batch et gold.demande_vitesse
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes: *demande
+  gold.reconciliation:
+    description: Écart entre les deux chemins, heure par heure
+    provenance: silver.courses et gold.demande_vitesse
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes:
+      heure: Heure de départ
+      nb_batch: Courses comptées par le batch
+      nb_temps_reel: Courses comptées par le temps réel
+      ecart: Temps réel moins batch
+  gold.cube:
+    description: Cube analytique par arrondissement, jour et heure
+    provenance: gold.demande
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes:
+      arrondissement: Arrondissement de départ, ou TOUS
+      jour: Jour de la semaine (1 = lundi), ou 0 pour tous
+      heure_jour: Heure de la journée, ou -1 pour toutes
+      nb_courses: Nombre de courses
+      recette: Somme des montants en dollars
+      recette_par_course: Montant moyen d'une course
+  gold.variables:
+    description: Variables du modèle, une ligne par zone et par heure
+    provenance: gold.demande
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes:
+      heure: Heure à prévoir
+      zone: Zone de départ
+      nb_courses: Nombre réel de courses (vide pour les heures à prévoir)
+      heure_jour: Heure de la journée
+      jour: Jour de la semaine (1 = lundi)
+      week_end: 1 le samedi et le dimanche
+      il_y_a_24h: Courses la veille à la même heure
+      il_y_a_48h: Courses l'avant-veille à la même heure
+      il_y_a_7j: Courses sept jours avant à la même heure
+      il_y_a_14j: Courses quatorze jours avant à la même heure
+      il_y_a_21j: Courses vingt et un jours avant à la même heure
+      habitude: Moyenne des trois dernières semaines, même jour et même heure
+      moyenne_7j: Moyenne sur sept jours, arrêtée 24 heures avant
+  gold.previsions:
+    description: Prévisions des 7 derniers jours et des 24 prochaines heures
+    provenance: gold.variables et modèle MLlib
+    responsable: Analytics et ML
+    conservation: Illimitée (totaux)
+    colonnes:
+      heure: Heure prévue
+      zone: Zone de départ
+      nb_courses: Nombre réel de courses (vide si pas encore connu)
+      prevision: Nombre de courses prévu
+  gold.evaluation:
+    description: Comparaison des modèles sur les 7 derniers jours
+    provenance: modele.py
+    responsable: Analytics et ML
+    conservation: Illimitée
+    colonnes:
+      modele: Nom du modèle
+      mae: Erreur moyenne en nombre de courses
+      rmse: Erreur quadratique moyenne
+      r2: Part de la variation expliquée
+      retenu: Vrai pour le modèle utilisé
+  gold.qualite:
+    description: Historique des contrôles Great Expectations
+    provenance: silver.py
+    responsable: Ingestion, lakehouse et qualité
+    conservation: Illimitée
+    colonnes:
+      date_controle: Date du contrôle
+      lot: Lot contrôlé
+      colonne: Colonne contrôlée
+      controle: Règle appliquée
+      pct_conforme: Pourcentage de lignes conformes
+      reussi: Vrai si le seuil est atteint

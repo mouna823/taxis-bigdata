@@ -1,0 +1,14 @@
+pyspark==3.5.7
+delta-spark==3.3.2
+great-expectations==1.25.0
+mlflow==3.19.0
+streamlit==1.69.0
+plotly
+pandas<3
+pyarrow
+psycopg2-binary
+pyyaml
+pyshp
+pyproj
+pytest
+sqlalchemy

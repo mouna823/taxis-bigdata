@@ -1,0 +1,181 @@
+name: taxis
+
+# Réglages communs à tous les services qui exécutent notre code Python.
+x-python: &python
+  build: .
+  image: taxis-plateforme
+  environment: &env-python
+    MOIS_HISTORIQUE: ${MOIS_HISTORIQUE}
+    MOIS_FLUX: ${MOIS_FLUX}
+    MINUTES_PAR_SECONDE: ${MINUTES_PAR_SECONDE}
+    CONSERVATION_JOURS: ${CONSERVATION_JOURS}
+    MDP_SOURCE: ${MDP_SOURCE}
+    MDP_PIPELINE: ${MDP_PIPELINE}
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+    MLFLOW_DISABLE_TELEMETRY: "true"     # aucune statistique d'usage envoyée à l'extérieur
+    GX_ANALYTICS_ENABLED: "false"
+  volumes:
+    - ./:/app
+    - donnees:/data
+
+services:
+  # ---------- 1. SOURCES ----------
+  telechargement:            # télécharge les fichiers officiels, puis s'arrête
+    <<: *python
+    entrypoint: /opt/spark-env/bin/python etapes/telecharger.py
+
+  postgres:                  # base "exploitation" (source) + base "decisionnel" (résultats)
+    image: postgres:17
+    command: postgres -c wal_level=logical
+    environment:
+      POSTGRES_PASSWORD: ${MDP_ADMIN}
+      MDP_SOURCE: ${MDP_SOURCE}
+      MDP_DEBEZIUM: ${MDP_DEBEZIUM}
+      MDP_PIPELINE: ${MDP_PIPELINE}
+      MDP_LECTEUR: ${MDP_LECTEUR}
+    volumes:
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 5s
+      retries: 20
+
+  simulateur:                # rejoue un mois de trajets comme s'ils arrivaient en direct
+    <<: *python
+    entrypoint: /opt/spark-env/bin/python etapes/simulateur.py
+    restart: on-failure
+    depends_on:
+      postgres: {condition: service_healthy}
+      telechargement: {condition: service_completed_successfully}
+
+  # ---------- 2. INGESTION EN FLUX (CDC) ----------
+  kafka:
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xmx512m
+    volumes:
+      - kafka:/var/lib/kafka/data
+    healthcheck:
+      test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  debezium:                  # lit le journal de PostgreSQL et envoie chaque trajet dans Kafka
+    image: debezium/connect:3.0.0.Final
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: connect_config
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_status
+      KAFKA_HEAP_OPTS: -Xmx512m
+      MDP_DEBEZIUM: ${MDP_DEBEZIUM}
+      # Permet au connecteur de lire son mot de passe dans l'environnement.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: curl -fs http://localhost:8083/connectors
+      interval: 10s
+      retries: 20
+
+  connecteur:                # déclare le connecteur dans Debezium, puis s'arrête
+    image: debezium/connect:3.0.0.Final
+    volumes:
+      - ./debezium/connecteur.json:/connecteur.json:ro
+    entrypoint: >
+      curl -fsS -X PUT -H "Content-Type: application/json" -d @/connecteur.json
+      http://debezium:8083/connectors/courses/config
+    depends_on:
+      debezium: {condition: service_healthy}
+
+  # ---------- 3. CHEMIN TEMPS RÉEL ----------
+  temps-reel:
+    <<: *python
+    entrypoint: /opt/spark-env/bin/python etapes/temps_reel.py
+    restart: on-failure
+    depends_on:
+      connecteur: {condition: service_completed_successfully}
+
+  # ---------- 4. CHEMIN BATCH + MLOPS ----------
+  airflow:
+    <<: *python
+    entrypoint: bash /app/dags/demarrer_airflow.sh
+    environment:
+      <<: *env-python
+      MDP_ADMIN: ${MDP_ADMIN}
+      AIRFLOW__CORE__DAGS_FOLDER: /app/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/mots_de_passe.json
+    volumes:
+      - ./:/app
+      - donnees:/data
+      - airflow:/opt/airflow
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      connecteur: {condition: service_completed_successfully}
+      telechargement: {condition: service_completed_successfully}
+
+  mlflow:
+    <<: *python
+    entrypoint: >
+      /opt/spark-env/bin/mlflow server --host 0.0.0.0 --port 5000 --workers 1
+      --backend-store-uri sqlite:////data/mlflow/mlflow.db
+      --artifacts-destination /data/mlflow/artefacts
+      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000
+    environment:
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"   # fonction inutile ici, qui prend beaucoup de mémoire
+    ports: ["127.0.0.1:5000:5000"]
+    depends_on:
+      telechargement: {condition: service_completed_successfully}
+
+  # ---------- 5. RESTITUTION ----------
+  dashboard:                 # tableau de bord métier
+    <<: *python
+    entrypoint: >
+      /opt/spark-env/bin/streamlit run dashboard/app.py --server.port 8501
+      --server.headless true --client.toolbarMode minimal --browser.gatherUsageStats false
+    environment:
+      MDP_LECTEUR: ${MDP_LECTEUR}   # compte en lecture seule uniquement
+    volumes:
+      - ./:/app:ro
+      - donnees:/data:ro              # pour la carte des zones, sans droit d'écriture
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  grafana:                   # suivi temps réel de la plateforme
+    image: grafana/grafana:13.4.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${MDP_ADMIN}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 5s
+      MDP_LECTEUR: ${MDP_LECTEUR}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/tableaux:/tableaux:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+volumes:
+  donnees:      # le lakehouse (Bronze, Silver, Gold), le modèle et MLflow
+  airflow:      # l'historique des exécutions
+  postgres:
+  kafka:

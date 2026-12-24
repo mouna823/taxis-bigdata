@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: Resultats
+    uid: resultats
+    type: grafana-postgresql-datasource
+    url: postgres:5432
+    user: lecteur
+    isDefault: true
+    jsonData: {database: decisionnel, sslmode: disable}
+    secureJsonData: {password: $MDP_LECTEUR}

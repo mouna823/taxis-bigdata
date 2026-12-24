@@ -1,0 +1,21 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.dbname": "exploitation",
+  "database.user": "debezium",
+  "database.password": "${env:MDP_DEBEZIUM}",
+  "plugin.name": "pgoutput",
+  "publication.name": "courses_pub",
+  "publication.autocreate.mode": "disabled",
+  "table.include.list": "public.courses",
+  "topic.prefix": "taxis",
+  "time.precision.mode": "connect",
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+  "topic.creation.default.partitions": "3",
+  "topic.creation.default.replication.factor": "1",
+  "topic.creation.default.retention.ms": "604800000"
+}
